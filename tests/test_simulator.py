@@ -289,6 +289,160 @@ class PolicyAndReserveTests(unittest.TestCase):
         self.assertEqual(b["executed_ms"], 0)
 
 
+class ReclaimReserveTests(unittest.TestCase):
+    """回收预留额度（reclaim）：保留槽位 + 工作保持借用。"""
+
+    def _reclaim_profile(self, **kw):
+        base = {"id": "RC", "name": "RC", "period_ms": 100, "quota_ms": 60,
+                "policy": POLICY_PREVIEW_RESERVE, "reserve_ms": 20,
+                "reclaim": True}
+        base.update(kw)
+        return base
+
+    def test_late_preview_reserve_still_on_time_thumb_earlier(self):
+        # 预览 50ms 才到达：原硬预留方案 p0 预留用不完，缩图被 Q-R=40 卡住；
+        # 回收后把空闲预留借给缩图，但预览保留槽位（含未到达段）不得被侵占。
+        tasks = [
+            {"id": "ta", "type": "thumb", "name": "ta",
+             "arrive_ms": 0, "cpu_ms": 100, "deadline_ms": None},
+            {"id": "pv", "type": "preview", "name": "pv",
+             "arrive_ms": 50, "cpu_ms": 30, "deadline_ms": 110},
+        ]
+        original = run_profile(
+            tasks, {**self._reclaim_profile(), "reclaim": False})
+        reclaimed = run_profile(tasks, self._reclaim_profile())
+        ot = {t["id"]: t for t in original["tasks"]}
+        rt = {t["id"]: t for t in reclaimed["tasks"]}
+        # 原方案按时的预览，回收后仍按时（同一完成时刻）。
+        self.assertEqual(ot["pv"]["status"], "done")
+        self.assertEqual(rt["pv"]["status"], "done")
+        self.assertEqual(rt["pv"]["finish_ms"], 110)
+        self.assertEqual(rt["pv"]["segments"], [[50, 70], [100, 110]])
+        # 每项缩图完工不晚于原方案。
+        self.assertLessEqual(rt["ta"]["finish_ms"], ot["ta"]["finish_ms"])
+        v = reclaimed["reclaim"]["verification"]
+        self.assertTrue(v["invariants_hold"])
+        self.assertTrue(v["verifiable"])
+        self.assertGreater(v["total_borrowed_ms"], 0)
+        # 逐周期标出缩图超出原缩图额度上限（Q-R=40）的 CPU 毫秒：
+        # p0 预览保留槽位本身占 20 拍无可借；p1 预览只需 10 拍，借出 10。
+        over = {b["index"]: b["borrowed_ms"] for b in v["period_borrow"]}
+        self.assertEqual(over[0], 0)
+        self.assertEqual(over[1], 10)
+        self.assertEqual(v["total_borrowed_ms"], 10)
+
+    def test_mixed_load_cross_period_borrowing(self):
+        tasks = [
+            {"id": "ta", "type": "thumb", "name": "ta",
+             "arrive_ms": 0, "cpu_ms": 200, "deadline_ms": None},
+            {"id": "tb", "type": "thumb", "name": "tb",
+             "arrive_ms": 0, "cpu_ms": 120, "deadline_ms": None},
+            {"id": "p1", "type": "preview", "name": "p1",
+             "arrive_ms": 0, "cpu_ms": 25, "deadline_ms": 60},
+            {"id": "p2", "type": "preview", "name": "p2",
+             "arrive_ms": 130, "cpu_ms": 40, "deadline_ms": 260},
+        ]
+        original = run_profile(
+            tasks, {**self._reclaim_profile(), "reclaim": False})
+        reclaimed = run_profile(tasks, self._reclaim_profile())
+        v = reclaimed["reclaim"]["verification"]
+        self.assertTrue(v["invariants_hold"])
+        # 跨周期确实发生了借用（多个周期有超上限用量）。
+        self.assertGreater(sum(1 for b in v["period_borrow"]
+                               if b["borrowed_ms"] > 0), 0)
+        # 原方案按时的预览，回收后状态/完成时刻完全一致。
+        o_by = {t["id"]: t for t in original["tasks"]}
+        r_by = {t["id"]: t for t in reclaimed["tasks"]}
+        for tid in ("p1", "p2"):
+            self.assertEqual(r_by[tid]["status"], "done")
+            self.assertEqual(r_by[tid]["finish_ms"],
+                             o_by[tid]["finish_ms"])
+        # 每项缩图不晚完工。
+        for tid in ("ta", "tb"):
+            self.assertLessEqual(r_by[tid]["finish_ms"],
+                                 o_by[tid]["finish_ms"])
+
+    def test_random_scenarios_keep_invariants(self):
+        rng = random.Random(20261205)
+        for _ in range(120):
+            specs = []
+            for i in range(rng.randint(1, 8)):
+                ttype = rng.choice(["preview", "preview", "thumb"])
+                arrive = rng.randint(0, 120)
+                cpu = rng.randint(1, 200)
+                dl = (arrive + rng.randint(20, 400)
+                      if ttype == "preview" else None)
+                specs.append({"id": f"t{i}", "type": ttype, "name": f"t{i}",
+                              "arrive_ms": arrive, "cpu_ms": cpu,
+                              "deadline_ms": dl})
+            period = rng.choice([50, 100, 200, 500])
+            quota = rng.randint(2, period)
+            reserve = rng.randint(1, quota - 1)
+            pr = self._reclaim_profile(period_ms=period, quota_ms=quota,
+                                       reserve_ms=reserve)
+            reclaimed = run_profile(specs, pr)
+            self.assertTrue(
+                reclaimed["reclaim"]["verification"]["invariants_hold"],
+                f"invariant broken: {specs} {period}/{quota}/{reserve}",
+            )
+
+    def test_reclaim_only_supported_for_strict_reserve(self):
+        from app.simulator import ScenarioError
+        base_task = [{"id": "p", "type": "preview", "arrive_ms": 0,
+                      "cpu_ms": 10, "deadline_ms": 100}]
+        # 预留为 0
+        with self.assertRaises(ScenarioError):
+            run_scenario({"tasks": base_task, "profiles": [{
+                "id": "A", "period_ms": 100, "quota_ms": 100,
+                "policy": POLICY_PREVIEW_RESERVE, "reserve_ms": 0,
+                "reclaim": True}]})
+        # 预留等于总额度
+        with self.assertRaises(ScenarioError):
+            run_scenario({"tasks": base_task, "profiles": [{
+                "id": "A", "period_ms": 100, "quota_ms": 100,
+                "policy": POLICY_PREVIEW_RESERVE, "reserve_ms": 100,
+                "reclaim": True}]})
+        # 批任务先用策略
+        with self.assertRaises(ScenarioError):
+            run_scenario({"tasks": base_task, "profiles": [{
+                "id": "A", "period_ms": 100, "quota_ms": 100,
+                "policy": POLICY_BATCH_FIRST, "reserve_ms": 0,
+                "reclaim": True}]})
+
+    def test_reclaim_disabled_matches_original_engine(self):
+        # 不勾选回收时，顶层结果就是原硬预留方案，且不含并排结构。
+        tasks = [
+            {"id": "ta", "type": "thumb", "arrive_ms": 0, "cpu_ms": 80,
+             "deadline_ms": None},
+            {"id": "pv", "type": "preview", "arrive_ms": 0, "cpu_ms": 20,
+             "deadline_ms": 120},
+        ]
+        run = run_profile(tasks, {**self._reclaim_profile(),
+                                  "reclaim": False})
+        self.assertFalse(run["reclaim"]["enabled"])
+        self.assertNotIn("verification", run["reclaim"])
+        self.assertNotIn("original", run["reclaim"])
+
+    def test_truncated_run_marks_unverifiable_but_keeps_original(self):
+        # 构造会触及安全上限的场景：超大工作量缩图 + 极小周期额度，
+        # 原方案与回收方案都可能截断；此时 verifiable=False，但原方案仍返回。
+        tasks = [
+            {"id": "big", "type": "thumb", "arrive_ms": 0,
+             "cpu_ms": 20000, "deadline_ms": None},
+            {"id": "pv", "type": "preview", "arrive_ms": 0,
+             "cpu_ms": 5, "deadline_ms": 50},
+        ]
+        pr = self._reclaim_profile(period_ms=10, quota_ms=8, reserve_ms=4)
+        run = run_profile(tasks, pr)
+        info = run["reclaim"]
+        self.assertIn("original", info)
+        self.assertIn("reclaimed", info)
+        if info["verification"]["truncated"]:
+            self.assertFalse(info["verification"]["verifiable"])
+        # 原方案结构始终完整可查看。
+        self.assertEqual(len(info["original"]["tasks"]), 2)
+
+
 class RandomEquivalenceTests(unittest.TestCase):
     def test_chunk_engine_matches_tick_reference(self):
         rng = random.Random(20261204)

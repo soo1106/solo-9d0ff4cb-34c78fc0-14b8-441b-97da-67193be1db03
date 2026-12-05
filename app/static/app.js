@@ -73,6 +73,16 @@ function renderProfileEditors() {
     const reserveDisabled = p.policy === "batch_first" ? " disabled" : "";
     const reserveWrapClass = p.policy === "batch_first" ? "pe-reserve-wrap disabled" : "pe-reserve-wrap";
     const ratio = p.period_ms > 0 ? Math.round((p.quota_ms / p.period_ms) * 1000) / 10 : 0;
+    // 回收仅在留额度策略且 0 < reserve < quota 时可用。
+    const reserveNum = Number(p.reserve_ms) || 0;
+    const quotaNum = Number(p.quota_ms) || 0;
+    const reclaimEligible = p.policy === "preview_reserve" && reserveNum > 0 && reserveNum < quotaNum;
+    const reclaimChecked = p.reclaim && reclaimEligible ? " checked" : "";
+    const reclaimWrapClass = reclaimEligible ? "pe-reclaim-wrap" : "pe-reclaim-wrap disabled";
+    const reclaimDisabled = reclaimEligible ? "" : " disabled";
+    const reclaimHint = reclaimEligible
+      ? "勾选后并排显示回收前后结果，逐周期标出借用的预留 CPU 毫秒"
+      : "仅“给预览留额度”策略、且预留大于 0 且小于总额度时可勾选";
     return `
       <div class="profile-editor ${toneClass}" data-pi="${i}">
         <div class="pe-title">
@@ -99,6 +109,13 @@ function renderProfileEditors() {
           <div class="pe-field full ${reserveWrapClass}" data-reserve-wrap>
             <label>预览硬预留 reserve（ms / 周期，仅“留额度”策略生效）</label>
             <input type="number" min="0" max="${esc(p.quota_ms)}" step="1" data-pf="reserve_ms" value="${esc(p.reserve_ms)}"${reserveDisabled}>
+          </div>
+          <div class="pe-field full ${reclaimWrapClass}" data-reclaim-wrap>
+            <label class="pe-check">
+              <input type="checkbox" data-pf="reclaim"${reclaimChecked}${reclaimDisabled}>
+              <span>回收预留额度（把预览用不完的预留借给缩图，预览可在截止内推迟）</span>
+            </label>
+            <div class="pe-reclaim-hint">${esc(reclaimHint)}</div>
           </div>
         </div>
       </div>`;
@@ -159,14 +176,19 @@ function collectScenario() {
     }
     const policy = p.policy;
     let reserve_ms = 0;
+    let reclaim = false;
     if (policy === "preview_reserve") {
       reserve_ms = parseNonNegInt(p.reserve_ms, `方案 ${letter} 的预览预留`, { max: quota_ms });
       if (reserve_ms > quota_ms) throw new Error(`方案 ${letter} 的预留不能超过每周期额度`);
+      reclaim = Boolean(p.reclaim);
+      if (reclaim && !(reserve_ms > 0 && reserve_ms < quota_ms)) {
+        throw new Error(`方案 ${letter}：回收预留额度仅支持预留大于 0 且小于总额度的“给预览留额度”方案`);
+      }
     }
     return {
       id: p.id || `profile-${letter}`,
       name: (p.name || "").trim() || `方案 ${letter}`,
-      period_ms, quota_ms, policy, reserve_ms,
+      period_ms, quota_ms, policy, reserve_ms, reclaim,
     };
   });
 
@@ -257,6 +279,7 @@ function policyText(p) {
   if (p.policy === "preview_reserve" && p.reserve_ms > 0) {
     text += `，预留 ${p.reserve_ms}ms/周期`;
   }
+  if (p.reclaim) text += "，回收预留";
   return text;
 }
 
@@ -281,15 +304,30 @@ function renderVerdicts(data) {
     const slowText = s.thumb_slowdown_ms === null
       ? "—"
       : `<span class="v-warn">+${fmtNum(s.thumb_slowdown_ms)} ms（+${s.thumb_slowdown_pct}%）</span>`;
+    let reclaimLine = "";
+    if (run.reclaim && run.reclaim.enabled) {
+      const rv = run.reclaim.verification;
+      const os = run.reclaim.original.summary;
+      const gain = (os.thumb_makespan_ms !== null && s.thumb_makespan_ms !== null)
+        ? os.thumb_makespan_ms - s.thumb_makespan_ms : null;
+      if (rv.truncated) {
+        reclaimLine = `<div class="v-line"><span class="v-k">回收核实：</span><span class="v-bad">试跑被截断，无法核实（原方案仍可查看）</span></div>`;
+      } else {
+        reclaimLine = `<div class="v-line"><span class="v-k">回收借用：</span><span class="v-good">累计 ${fmtNum(rv.total_borrowed_ms)} ms</span>${
+          gain !== null && gain > 0 ? `<span class="muted">，缩图批量完工提前 ${fmtNum(gain)} ms</span>` : '<span class="muted">，缩图完工不晚于原方案</span>'
+        }</div>`;
+      }
+    }
     return `
       <div class="verdict ${cls}">
         <h3><span class="pe-letter ${i === 0 ? "a" : "b"}" style="width:24px;height:24px;border-radius:7px;font-size:13px">${letter}</span>${esc(p.name)}</h3>
-        <div class="v-params">Q=${p.quota_ms}ms / P=${p.period_ms}ms · 单核 ${(100 * p.quota_ms / p.period_ms).toFixed(1)}% · ${esc(policyText(p))}</div>
+        <div class="v-params">Q=${p.quota_ms}ms / P=${p.period_ms}ms · 单核 ${(100 * p.quota_ms / p.period_ms).toFixed(1)}% · ${esc(policyText(p))}${p.reclaim ? " · 回收已开" : ""}</div>
         <div class="v-lines">
           <div class="v-line"><span class="v-k">预览：</span>${headline}</div>
           <div class="v-line"><span class="v-k">缩图完成：</span><span class="v-v">${s.thumb_done}/${s.thumb_total}</span>
             <span class="v-k">最晚 ${fmtMs(s.thumb_makespan_ms)}，无限制基线 ${fmtMs(s.baseline_thumb_makespan_ms)}</span></div>
           <div class="v-line"><span class="v-k">额度拖慢缩图：</span>${slowText}</div>
+          ${reclaimLine}
           <div class="v-line"><span class="v-k">额度耗尽停跑：</span><span class="v-v ${s.throttled_ms > 0 ? "v-bad" : "v-good"}">${fmtMs(s.throttled_ms)}</span><span class="muted">（${s.throttle_interval_count} 段）</span></div>
         </div>
       </div>`;
@@ -316,6 +354,43 @@ function renderCompareTable(data) {
       label: "调度策略",
       cells: (r) => esc(policyText(r.profile)),
       align: "left",
+    },
+    {
+      label: "回收预留额度",
+      cells: (r) => {
+        if (!r.reclaim || !r.reclaim.eligible) return '<span class="muted">不适用</span>';
+        return r.reclaim.enabled
+          ? '<span class="pill pill-info">已开启</span>'
+          : '<span class="muted">未开启</span>';
+      },
+    },
+    {
+      label: "回收：累计借用预留",
+      cells: (r) => {
+        if (!r.reclaim || !r.reclaim.enabled) return '<span class="muted">—</span>';
+        const rv = r.reclaim.verification;
+        if (rv.truncated) return '<span class="pill pill-bad">截断，无法核实</span>';
+        return `<span class="${rv.total_borrowed_ms > 0 ? "delta-early" : "muted"}">${fmtMs(rv.total_borrowed_ms)}</span>`;
+      },
+    },
+    {
+      label: "回收：不变量核实",
+      cells: (r) => {
+        if (!r.reclaim || !r.reclaim.enabled) return '<span class="muted">—</span>';
+        const rv = r.reclaim.verification;
+        if (rv.truncated) return '<span class="pill pill-bad">无法核实</span>';
+        return rv.invariants_hold
+          ? '<span class="pill pill-ok">通过</span>'
+          : '<span class="pill pill-bad">未通过</span>';
+      },
+    },
+    {
+      label: "回收前缩图批量完工",
+      cells: (r) => {
+        if (!r.reclaim || !r.reclaim.enabled) return '<span class="muted">—</span>';
+        return fmtMs(r.reclaim.original.summary.thumb_makespan_ms);
+      },
+      muted: true,
     },
     {
       label: "预览按时完成",
@@ -531,6 +606,10 @@ function renderPeriodsBox(run) {
   const rows = run.periods.map((per) => {
     const prevW = (100 * per.preview_used_ms / per.quota_ms);
     const thumbW = (100 * per.thumb_used_ms / per.quota_ms);
+    const over = per.thumb_over_cap_ms ?? 0;
+    const overTag = over > 0
+      ? `<span class="period-over" title="缩图本周期用量超出原硬预留口径下的缩图上限（Q−R）">超上限 +${fmtNum(over)}</span>`
+      : "";
     return `
       <div class="period-row" title="周期 ${per.index}：${per.start_ms}–${per.end_ms} ms">
         <span>#${per.index}</span>
@@ -539,7 +618,7 @@ function renderPeriodsBox(run) {
           <span class="pb-thumb" style="width:${thumbW}%"></span>
         </span>
         <span>${per.used_ms}/${per.quota_ms}</span>
-        <span class="pr-pct">${per.utilization_pct}%</span>
+        <span class="pr-pct">${per.utilization_pct}%${overTag}</span>
       </div>`;
   }).join("");
   return `
@@ -564,6 +643,94 @@ function renderThrottleBox(run) {
     </div>`;
 }
 
+function renderReclaimBox(run) {
+  const info = run.reclaim;
+  if (!info || !info.enabled) return "";
+  const v = info.verification;
+  const orig = info.original;
+  const rec = info.reclaimed;
+  const oById = Object.fromEntries(orig.tasks.map((t) => [t.id, t]));
+  const rById = Object.fromEntries(rec.tasks.map((t) => [t.id, t]));
+
+  // 顶部校验结论。
+  let banner;
+  if (v.truncated) {
+    banner = `<div class="alert alert-warn">任一试跑被安全上限截断，<b>无法核实回收效果</b>（不变量结论不可用）；下方仍并排保留原方案与回收方案结果供查看。</div>`;
+  } else if (v.invariants_hold) {
+    banner = `<div class="alert alert-ok">已核实回收安全：原方案按时的预览回收后仍按时；每项缩图完工均不晚于原方案。累计借走预留 <b>${fmtNum(v.total_borrowed_ms)}</b> CPU ms。</div>`;
+  } else {
+    const names = [...v.preview_violations, ...v.thumb_violations]
+      .map((x) => esc(x.id)).join("、");
+    banner = `<div class="alert alert-error">回收不变量校验未通过（涉及：${names}），请检查场景输入。</div>`;
+  }
+
+  // 并排任务结果（回收前 / 回收后）。
+  const taskRows = rec.tasks.map((rt) => {
+    const ot = oById[rt.id];
+    const tag = rt.type === "preview"
+      ? '<span class="row-type-tag tag-preview">预览</span>'
+      : '<span class="row-type-tag tag-thumb">缩图</span>';
+    const cell = (t) => {
+      if (!t) return '<span class="muted">—</span>';
+      if (t.status === "done") return `${statusBadge(t)}<div class="num">${fmtMs(t.finish_ms)}</div>`;
+      if (t.status === "timeout") return `${statusBadge(t)}<div class="num">${fmtMs(t.timeout_ms)}</div>`;
+      return `${statusBadge(t)}<div class="muted">剩 ${fmtNum(t.remaining_ms)} ms</div>`;
+    };
+    let delta = "";
+    if (rt.type === "thumb" && ot && rt.status === "done" && ot.status === "done") {
+      const d = rt.finish_ms - ot.finish_ms;
+      if (d < 0) delta = `<span class="delta-early">提前 ${fmtNum(-d)} ms</span>`;
+      else if (d === 0) delta = '<span class="muted">持平</span>';
+      else delta = `<span class="delta-late">晚 ${fmtNum(d)} ms</span>`;
+    } else if (rt.type === "preview" && ot) {
+      if (ot.status === "done" && rt.status === "done") {
+        delta = rt.finish_ms <= ot.finish_ms
+          ? (rt.finish_ms < ot.finish_ms ? `<span class="delta-early">提前 ${fmtNum(ot.finish_ms - rt.finish_ms)} ms</span>` : '<span class="muted">同样按时</span>')
+          : `<span class="delta-late">按时性劣化</span>`;
+      } else if (ot.status !== "done" && rt.status === ot.status) {
+        delta = '<span class="muted">原方案即未按时，状态未劣化</span>';
+      }
+    }
+    return `
+      <tr>
+        <td>${tag}${esc(rt.name)}<div class="muted" style="font-size:11px;font-family:var(--mono)">${esc(rt.id)}</div></td>
+        <td>${cell(ot)}</td>
+        <td>${cell(rt)}</td>
+        <td class="num">${delta}</td>
+      </tr>`;
+  }).join("");
+
+  // 逐周期：标出缩图实际超出原缩图额度上限的 CPU 毫秒。
+  const periodRows = v.period_borrow.map((b) => {
+    const over = b.borrowed_ms;
+    const overCls = over > 0 ? "borrow-yes" : "borrow-no";
+    return `
+      <div class="borrow-row" title="周期 ${b.index}：原缩图上限 ${b.thumb_cap_ms} ms">
+        <span class="borrow-idx">#${b.index}</span>
+        <span class="borrow-range">${fmtNum(b.start_ms)}–${fmtNum(b.end_ms)}</span>
+        <span class="borrow-cap">上限 ${fmtNum(b.thumb_cap_ms)}</span>
+        <span class="borrow-th">回收后缩图 ${fmtNum(b.reclaimed_thumb_used_ms)} ms</span>
+        <span class="borrow-over ${overCls}">${over > 0 ? `超上限 +${fmtNum(over)} ms` : "未超上限"}</span>
+      </div>`;
+  }).join("");
+
+  return `
+    <div class="reclaim-box">
+      <h4>回收预留额度 · 回收前（硬预留不借用）/ 回收后（EDF 保留槽位 + 借用）并排对照</h4>
+      ${banner}
+      <div class="reclaim-table-wrap">
+        <table class="reclaim-table">
+          <thead>
+            <tr><th>任务</th><th>回收前结果</th><th>回收后结果</th><th>变化</th></tr>
+          </thead>
+          <tbody>${taskRows}</tbody>
+        </table>
+      </div>
+      <h5>逐周期缩图借用（原缩图额度上限 = Q − R = ${fmtNum(run.profile.quota_ms - run.profile.reserve_ms)} ms / 周期）</h5>
+      <div class="borrow-list">${periodRows}</div>
+    </div>`;
+}
+
 function renderRunPanels(data, chartEnd) {
   const host = $("#run-panels");
   host.innerHTML = data.runs.map((run, i) => {
@@ -576,6 +743,9 @@ function renderRunPanels(data, chartEnd) {
       `<span class="chip">CPU 上限 <b>${(100 * p.quota_ms / p.period_ms).toFixed(1)}%</b></span>`,
       `<span class="chip">策略 <b>${esc(POLICY_LABEL[p.policy])}</b></span>`,
       p.policy === "preview_reserve" ? `<span class="chip">预览预留 <b>${fmtNum(p.reserve_ms)}</b> ms</span>` : "",
+      run.reclaim && run.reclaim.enabled
+        ? `<span class="chip chip-reclaim">回收预留 <b>已开启</b></span>`
+        : (run.reclaim && run.reclaim.eligible ? '<span class="chip">回收预留 <b>未开启</b></span>' : ""),
       s.preview_timeout > 0
         ? `<span class="chip chip-bad">预览超时 <b>${s.preview_timeout}</b> 个</span>`
         : `<span class="chip chip-ok">预览全部按时 <b>${s.preview_done}/${s.preview_total}</b></span>`,
@@ -586,7 +756,10 @@ function renderRunPanels(data, chartEnd) {
     ].join("");
 
     const guardNote = s.capped
-      ? `<div class="alert alert-error" style="margin:12px 0 0">部分任务触及仿真安全上限仍未完成（状态“模拟截断”）。请减小任务 CPU 量或放宽额度后重试。</div>`
+      ? `<div class="alert alert-error" style="margin:12px 0 0">部分任务触及仿真安全上限仍未完成（状态“模拟截断”）。请减小任务 CPU 量或放宽额度后重试。${
+        run.reclaim && run.reclaim.enabled
+          ? "回收效果因此无法核实，下方并排结果中原方案仍可查看。" : ""
+      }</div>`
       : "";
 
     return `
@@ -596,6 +769,7 @@ function renderRunPanels(data, chartEnd) {
         <div class="chip-row">${chips}</div>
         ${renderGantt(run, chartEnd)}
         ${guardNote}
+        ${renderReclaimBox(run)}
         ${renderTaskTable(run)}
         <div class="detail-grid">
           ${renderPeriodsBox(run)}
@@ -663,7 +837,7 @@ function bindEditorEvents() {
     const i = Number(card.dataset.pi);
     const f = e.target.dataset.pf;
     if (!f || !state.profiles[i]) return;
-    state.profiles[i][f] = e.target.value;
+    state.profiles[i][f] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
     if (f === "quota_ms") {
       const ratio = card.querySelector("[data-ratio]");
       const q = Number(state.profiles[i].quota_ms);
@@ -673,6 +847,11 @@ function bindEditorEvents() {
       }
       const reserveInput = card.querySelector('[data-pf="reserve_ms"]');
       if (reserveInput) reserveInput.max = String(q);
+      // 额度/预留变化会影响回收勾选可用性，重渲染编辑卡。
+      renderProfileEditors();
+    }
+    if (f === "reserve_ms") {
+      renderProfileEditors();
     }
   });
   $("#profile-editors").addEventListener("change", (e) => {
@@ -681,7 +860,7 @@ function bindEditorEvents() {
     const i = Number(card.dataset.pi);
     const f = e.target.dataset.pf;
     if (!f || !state.profiles[i]) return;
-    state.profiles[i][f] = e.target.value;
+    state.profiles[i][f] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
     if (f === "policy") {
       const isBatch = e.target.value === "batch_first";
       const wrap = card.querySelector("[data-reserve-wrap]");
@@ -689,6 +868,8 @@ function bindEditorEvents() {
       wrap.classList.toggle("disabled", isBatch);
       input.disabled = isBatch;
       if (isBatch) state.profiles[i].reserve_ms = 0;
+      // 切策略后回收可用性变化，重渲染（保留已勾选状态由 eligibility 决定）。
+      renderProfileEditors();
     }
   });
 

@@ -8,6 +8,7 @@
 - 两类任务**共享每周期额度**，用满就停跑等下一周期，**已算进度跨周期保留**；
 - 预览到截止时刻还没完成就**在该时刻终止**，**已用掉的额度照扣**；
 - 策略可切换：**给预览留额度**（EDF 优先 + 每周期硬预留 R）或**让批任务先用**（缩图 FIFO 严格优先）；
+- 留额度策略且 `0 < R < Q` 时可勾选 **回收预留额度**：把预览用不完的硬预留（含晚到预览到达前的空闲、周期剩余 CPU）借给缩图，预览可在截止内推迟；原方案按时的预览回收后仍按时、每项缩图完工不晚于原方案，页面**并排显示回收前后结果并逐周期标出借用的 CPU 毫秒**；
 - 逐项显示每个任务的**完成 / 超时时刻**，甘特图与时间带上**标出额度耗尽后停跑的时段**、周期边界与预览截止线，并给出两组对比和相对“无限额度基线”的缩图变慢百分比。
 
 ## 快速开始（Docker Compose，推荐）
@@ -76,6 +77,15 @@ python -m app.web            # 或 flask --app app.web run --debug
   - `preview_reserve`：预览按**最早截止优先（EDF）**调度；`R` 为硬预留，
     缩图每周期最多用 `Q−R`，预留部分只给预览，预览用不完也不借给缩图
     （保守口径，便于看预留代价）。
+    - **回收预留额度（可选，仅 `0 < R < Q`）**：勾选后引擎先跑一遍原硬预留
+      方案，把其中预览实际执行的 CPU 拍作为“保留槽位”；回收方案里这些槽位
+      在对应预览仍待完成期间强制留给预览（未到达也留空等待、不借出去），
+      其余拍（含原硬预留造成的空闲拍、周期剩余 CPU）在有缩图可跑时全部借给
+      FIFO 缩图头，缩图不再受每周期 `Q−R` 上限、可用到本周期 `Q`。预览可以
+      在自身截止内被推迟，但**原方案按时的每项预览回收后仍按时；每项缩图
+      完工不晚于原方案**。引擎对每次回收都核对这两条不变量，并逐周期标出
+      缩图实际超出原缩图额度上限（`Q−R`）的 CPU 毫秒。任一试跑触及仿真安全
+      上限被截断时，标记“无法核实回收效果”，但原方案结果仍完整返回可查看。
   - `batch_first`：缩图按到达 FIFO **严格优先**，无缩图可跑时预览才按 EDF 填空。
 - 预览在 `deadline_ms` 时刻仍未完成即终止于该时刻（`status=timeout`），
   已执行 CPU 照常计入周期用量；恰好在截止时刻完成算按时。
@@ -111,14 +121,20 @@ python -m app.web            # 或 flask --app app.web run --debug
 }
 ```
 
-`policy` 取 `preview_reserve` 或 `batch_first`；API 支持 1–4 组方案，
-页面固定两组。响应 `runs[]` 中每个方案含：
+`policy` 取 `preview_reserve` 或 `batch_first`；留额度方案可带布尔字段
+`reclaim: true` 开启回收（仅当 `0 < reserve_ms < quota_ms`，否则返回 400）。
+API 支持 1–4 组方案，页面固定两组。勾选回收时，响应 `runs[]` 中该方案额外含
+`reclaim` 对象：`eligible/enabled`、`verification`（`invariants_hold`、
+`verifiable`、`truncated`、`total_borrowed_ms`、`period_borrow[]` 逐周期借用、
+违反明细）以及并排的 `original`（原硬预留）与 `reclaimed`（回收后）两套完整
+结果；顶层 `tasks[]/periods[]/summary` 默认展示回收后的结果。响应其余字段：
 
 - `tasks[]`：`status`（`done`/`timeout`/`capped`）、`finish_ms`、
   `timeout_ms`、`executed_ms`、`remaining_ms`、`segments`（合并后的执行区间）、
   `baseline_finish_ms`；
 - `throttle_intervals`：额度耗尽停跑区间 `[[start,end), ...]`；
 - `periods[]`：逐周期 `used_ms / preview_used_ms / thumb_used_ms /
+  thumb_cap_ms / thumb_over_cap_ms（缩图超原缩图上限的借用毫秒）/
   throttle_ms / utilization_pct`；
 - `summary`：预览/缩图达标与超时计数、缩图 makespan 与基线、变慢百分比、
   停跑总时长等；
@@ -159,7 +175,8 @@ bash scripts/run_tests.sh
 # 或：python3 -m unittest discover -s tests -v
 ```
 
-实测 12 个用例全部通过；关键实测数字、jsdom 前端冒烟与对照实验见
+实测 18 个用例全部通过（含回收口径的晚到预览、混合跨周期借用、120 例随机
+不变量、勾选校验、截断标记）；关键实测数字、jsdom 前端冒烟与对照实验见
 [`docs/VERIFICATION.md`](docs/VERIFICATION.md)。
 
 ## 已知边界 / 余项
@@ -167,6 +184,8 @@ bash scripts/run_tests.sh
 - 本仓库交付时所在沙箱无 Docker，Compose 未在该处实跑（入口已用同版本
   gunicorn 验证）；在有 Docker 的主机上 `docker compose up --build` 即可。
 - 仿真为确定性毫秒模型，未建模真实调度/IO 开销；结论用于档位相对比较。
-- 硬预留为“不借用”保守口径；如需“预留可被批任务借用、预览到达再抢占”
-  等更细策略，可在引擎中扩展。
+- 硬预留默认是“不借用”保守口径；勾选“回收预留额度”后改为保留槽位 + 工作
+  保持借用（预览可在截止内推迟、原按时预览不劣化、缩图不晚完工），仅支持
+  `0 < reserve < quota` 的留额度方案；`reserve=0` 或 `reserve=quota` 时勾选
+  会被前后端共同拒绝。
 - 页面固定两组方案编辑卡（API 已支持最多 4 组），暂无结果导出/存档。

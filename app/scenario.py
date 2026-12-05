@@ -40,11 +40,13 @@ DEFAULT_TASKS: list[dict] = [
 DEFAULT_PROFILES: list[dict] = [
     {
         "id": "A",
-        "name": "方案 A · 60% 限额 + 预览留额",
+        "name": "方案 A · 60% 限额 + 预览留额（可回收）",
         "period_ms": 1000,
         "quota_ms": 600,
         "policy": POLICY_PREVIEW_RESERVE,
         "reserve_ms": 240,
+        # 0 < 240 < 600，满足回收口径：页面会并排给出回收前后结果。
+        "reclaim": True,
     },
     {
         "id": "B",
@@ -53,6 +55,7 @@ DEFAULT_PROFILES: list[dict] = [
         "quota_ms": 900,
         "policy": POLICY_BATCH_FIRST,
         "reserve_ms": 0,
+        "reclaim": False,
     },
 ]
 
